@@ -1,0 +1,305 @@
+id: hello_python_docker
+namespace: company.team
+
+
+
+tasks:
+
+  - id: clean_erp
+    type: io.kestra.plugin.scripts.python.Script
+    beforeCommands:
+      - pip install requests pandas pyarrow
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+    containerImage: python:3.11-slim
+    inputFiles:
+      clean_erp.py: "{{ read('scripts/clean_erp.py') }}"
+      erp.csv: "{{ read('data/erp.csv') }}"
+    outputFiles:
+    - erp_clean.csv
+    script: |
+      import sys
+      sys.path.append('/app/scripts')
+      from clean_erp import main
+      main()
+
+
+
+
+
+
+  - id: dedoublonnage_erp
+    type: io.kestra.plugin.jdbc.duckdb.Query
+    inputFiles:
+      erp.csv: "{{ read('data/erp.csv') }}"
+    outputDbFile: true
+    sql: |
+      CREATE TABLE erp_raw AS 
+      SELECT * FROM read_csv_auto('erp.csv', delim=';', header=true);
+
+      SELECT * FROM (
+        SELECT *, ROW_NUMBER() OVER (PARTITION BY product_id ORDER BY product_id) AS rn
+        FROM erp_raw
+      ) WHERE rn = 1;
+
+    store:  true
+
+  - id: export_result_erp
+    type: io.kestra.plugin.serdes.csv.CsvWriter
+    from: "{{  outputs.dedoublonnage_erp.uri }}"  
+
+  - id: test_doublons_erp
+    type: io.kestra.plugin.jdbc.duckdb.Query
+    inputFiles:
+      erp.csv: "{{outputs.export_result_erp.uri }}"
+    sql: |
+      CREATE TABLE erp_clean AS 
+      SELECT * FROM read_csv_auto('erp.csv', header=true);
+    
+      SELECT 
+        CASE 
+        WHEN COUNT(*) = 0 THEN 'OK: aucun doublon'
+        ELSE 'ERREUR: doublons trouvés'
+      END AS test_doublons_status
+      FROM (
+      SELECT product_id, COUNT(*) as nb
+      FROM erp_clean
+      GROUP BY product_id
+      HAVING nb > 1
+      );
+    store: true
+
+
+
+  - id: test_valeurs_manquantes_erp
+    type: io.kestra.plugin.jdbc.duckdb.Query
+    inputFiles:
+      erp.csv: "{{ outputs.export_result_erp.uri }}"
+    outputDbFile: true
+    sql: |
+      CREATE TABLE erp_clean AS 
+      SELECT * FROM read_csv_auto('erp.csv', header=true);
+
+      WITH null_counts AS (
+      SELECT COUNT(*) AS nb_nulls
+      FROM erp_clean
+      WHERE product_id IS NULL
+      ) 
+
+      SELECT 
+        CASE 
+        WHEN COALESCE(nb_nulls, 0) = 0 THEN 'OK: aucune valeur manquante'
+        ELSE 'ERREUR: ' || nb_nulls || ' valeur(s) manquante(s) dans product_id'
+        END AS test_valeurs_manquantes_status
+        FROM null_counts;
+
+    store: true
+
+
+
+
+
+
+  - id: dedoublonnage_web
+    type: io.kestra.plugin.jdbc.duckdb.Query
+    inputFiles:
+      web.csv: "{{ read('data/web.csv') }}"
+    outputDbFile: true
+    sql: |
+      CREATE TABLE web_raw AS 
+      SELECT * FROM read_csv_auto('web.csv', delim=';', header=true);
+
+ 
+      SELECT 
+        TRY_CAST(sku AS VARCHAR) AS sku,  
+        SUM(TRY_CAST(total_sales AS DOUBLE)) AS total_sales
+      FROM web_raw
+      GROUP BY TRY_CAST(sku AS VARCHAR);  
+
+    store: true
+
+  - id: export_result_web
+    type: io.kestra.plugin.serdes.csv.CsvWriter
+    from: "{{  outputs.dedoublonnage_web.uri }}"  
+    
+
+
+
+
+  - id: dedoublonnage_liaison
+    type: io.kestra.plugin.jdbc.duckdb.Query
+    inputFiles:
+      liaison.csv: "{{ read('data/liaison.csv') }}"
+    outputDbFile: true
+    sql: |
+      CREATE TABLE liaison_raw AS 
+      SELECT * FROM read_csv_auto('liaison.csv', delim=';', header=true);
+
+    
+      SELECT * FROM (
+        SELECT *, ROW_NUMBER() OVER (PARTITION BY product_id ORDER BY product_id) AS rn
+        FROM liaison_raw
+      ) WHERE rn = 1;
+
+
+    store:  true
+
+  - id: export_result_liaison
+    type: io.kestra.plugin.serdes.csv.CsvWriter
+    from: "{{  outputs.dedoublonnage_liaison.uri }}" 
+    
+
+
+
+  - id: fusion_donnees
+    type: io.kestra.plugin.jdbc.duckdb.Query
+    inputFiles:
+      web.csv: "{{ outputs.export_result_web.uri }}"
+      erp.csv: "{{ outputs.export_result_erp.uri }}"
+      liaison.csv: "{{ outputs.export_result_liaison.uri }}"
+    sql: |
+    
+      CREATE TABLE web AS 
+      SELECT * FROM read_csv_auto('web.csv',delim=',', header=true);
+
+      CREATE TABLE erp AS 
+      SELECT * FROM read_csv_auto('erp.csv',delim=',', header=true);
+
+      CREATE TABLE liaison AS 
+      SELECT * FROM read_csv_auto('liaison.csv',delim=',', header=true);
+
+  
+      
+      SELECT 
+      web.sku,
+      web.total_sales,
+      erp.price,
+      
+      
+      FROM web 
+      JOIN liaison ON web.sku = liaison.id_web
+      JOIN erp ON liaison.product_id = erp.product_id;
+
+
+
+    store:  true
+  
+  - id: export_result_fusion_donnees
+    type: io.kestra.plugin.serdes.csv.CsvWriter
+    from: "{{  outputs.fusion_donnees.uri }}" 
+
+
+
+
+
+
+  - id: test_jointure
+    type: io.kestra.plugin.scripts.python.Script
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+    containerImage: python:3.11-slim
+    beforeCommands:
+    - pip install pandas
+    inputFiles:
+      test_jointure.py: "{{ read('scripts/test_jointure.py') }}"
+      fusion_donnees.csv: "{{ outputs.fusion_donnees.uri }}"
+    outputFiles:
+    - result_jointure.txt
+    script: |
+      import sys
+      sys.path.append('/app/scripts')
+      from test_jointure import main
+      main()
+
+
+  - id: capital_produit
+    type: io.kestra.plugin.jdbc.duckdb.Query
+    inputFiles:
+      fusion_donnees.csv: "{{ outputs.export_result_fusion_donnees.uri }}"
+      
+    sql: |
+    
+      CREATE TABLE fusion_donnees AS 
+      SELECT * FROM read_csv('fusion_donnees.csv',delim=',', header=true);
+ 
+      
+      SELECT 
+      sku,
+      total_sales,
+      price,
+
+      TRY_CAST(total_sales AS DOUBLE) * 
+      TRY_CAST(REPLACE(price, ',', '.') AS DOUBLE) AS capital_produit
+      FROM fusion_donnees
+
+
+
+    store:  true
+  
+  - id: export_result_capital_produit
+    type: io.kestra.plugin.serdes.csv.CsvWriter
+    from: "{{  outputs.capital_produit.uri }}" 
+
+
+
+  - id: test_chiffre_affaire
+    type: io.kestra.plugin.scripts.python.Script
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+    containerImage: python:3.11-slim
+    beforeCommands:
+      - pip install pandas
+    inputFiles:
+      test_ca.py: "{{ read('scripts/test_ca.py') }}"
+      capital_produit.csv: "{{ outputs.export_result_capital_produit.uri }}"
+    outputFiles:
+      - result_ca.txt
+    script: |
+      import sys
+      sys.path.append('/app/scripts')
+      from test_ca import main
+      main()
+
+  - id: zscore_segment
+    type: io.kestra.plugin.scripts.python.Script
+    beforeCommands:
+      - pip install pandas pyarrow
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+    containerImage: python:3.11-slim
+    inputFiles:
+      zscore_segment.py: "{{ read('scripts/zscore_segment.py') }}"
+      erp.csv: "{{ read('data/erp.csv') }}"
+    outputFiles:
+      - erp_segment.csv
+      - erp_ordinaire.csv
+      - erp_millesime.csv
+      - erp_segment.parquet
+      - erp_ordinaire.parquet
+      - erp_millesime.parquet
+
+    script: |
+      import sys
+      sys.path.append('/app/scripts')
+      from zscore_segment import main
+      main()
+
+
+  - id: test_nombre_millesime
+    type: io.kestra.plugin.scripts.python.Script
+    beforeCommands:
+      - pip install pandas pytest
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+    containerImage: python:3.11-slim
+    inputFiles:
+      test_zscore_millesime.py: "{{ read('scripts/test_zscore_millesime.py') }}"
+      erp_millesime.csv: "{{ outputs.zscore_segment.outputFiles['erp_millesime.csv'] }}"
+    outputFiles:
+      - result_zscore.txt
+    script: |
+      import sys
+      sys.path.append('/app/scripts')
+      from test_zscore_millesime import main
+      main()
+
